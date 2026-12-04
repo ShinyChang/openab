@@ -304,7 +304,7 @@ impl Dispatcher {
     ///
     /// Unlike dispatcher keys, session keys never include sender identity.
     /// They track the logical conversation thread across all grouping modes.
-    fn session_key(thread_channel: &ChannelRef) -> String {
+    pub(crate) fn session_key(thread_channel: &ChannelRef) -> String {
         let logical_thread_id = thread_channel
             .thread_id
             .as_deref()

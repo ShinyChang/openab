@@ -1261,6 +1261,25 @@ pub async fn run_slack_adapter(
                                                     .await;
                                                 });
                                             }
+                                            "agent_session_stopped" => {
+                                                let event = event.clone();
+                                                let adapter = adapter.clone();
+                                                let router = router.clone();
+                                                let allowed_channels = allowed_channels.clone();
+                                                let allowed_users = allowed_users.clone();
+                                                tokio::spawn(async move {
+                                                    handle_session_stop(
+                                                        &event,
+                                                        &adapter,
+                                                        &router,
+                                                        allow_all_channels,
+                                                        allow_all_users,
+                                                        &allowed_channels,
+                                                        &allowed_users,
+                                                    )
+                                                    .await;
+                                                });
+                                            }
                                             _ => {}
                                         }
                                     }
@@ -1403,6 +1422,93 @@ fn is_dm_channel(channel_id: &str) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Target of a native Slack stop-button click (`agent_session_stopped`).
+#[derive(Debug, PartialEq)]
+struct SessionStop {
+    channel_id: String,
+    thread_ts: String,
+    user_id: String,
+}
+
+fn parse_session_stop(event: &serde_json::Value) -> Option<SessionStop> {
+    let field = |k: &str| {
+        event[k]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    Some(SessionStop {
+        channel_id: field("channel")?,
+        thread_ts: field("thread_ts")?,
+        user_id: field("user")?,
+    })
+}
+
+/// Same channel and user allow-lists as `handle_message`, because everyone in the channel sees the button.
+fn stop_permitted(
+    stop: &SessionStop,
+    allow_all_channels: bool,
+    allow_all_users: bool,
+    allowed_channels: &HashSet<String>,
+    allowed_users: &HashSet<String>,
+) -> bool {
+    (allow_all_channels || allowed_channels.contains(&stop.channel_id))
+        && (allow_all_users || allowed_users.contains(&stop.user_id))
+}
+
+async fn handle_session_stop(
+    event: &serde_json::Value,
+    adapter: &Arc<SlackAdapter>,
+    router: &Arc<crate::adapter::AdapterRouter>,
+    allow_all_channels: bool,
+    allow_all_users: bool,
+    allowed_channels: &HashSet<String>,
+    allowed_users: &HashSet<String>,
+) {
+    let Some(stop) = parse_session_stop(event) else {
+        warn!("agent_session_stopped without channel, thread_ts or user; ignoring");
+        return;
+    };
+    if !stop_permitted(
+        &stop,
+        allow_all_channels,
+        allow_all_users,
+        allowed_channels,
+        allowed_users,
+    ) {
+        info!(user_id = %stop.user_id, "stop button clicked by a denied Slack user; ignoring");
+        return;
+    }
+    let decision = router.gate_incoming(
+        "slack",
+        &stop.channel_id,
+        is_dm_channel(&stop.channel_id),
+        &stop.user_id,
+    );
+    if !decision.is_allowed() {
+        info!(user_id = %stop.user_id, ?decision, "stop button denied by trust gate");
+        return;
+    }
+    let thread = ChannelRef {
+        platform: "slack".into(),
+        channel_id: stop.channel_id.clone(),
+        thread_id: Some(stop.thread_ts.clone()),
+        parent_id: None,
+        origin_event_id: None,
+    };
+    // Not cancel_buffered_thread: it aborts the consumer running the turn, which skips the turn's finalize.
+    let session_key = crate::dispatch::Dispatcher::session_key(&thread);
+    match router.pool().cancel_session(&session_key).await {
+        Ok(()) => {
+            info!(user_id = %stop.user_id, "stop button: sent session/cancel");
+            let _ = adapter.send_message(&thread, "🛑 Stopped.").await;
+        }
+        Err(e) => debug!(error = %e, "stop button: no session to cancel"),
+    }
+    // Slack leaves the session in `processing` after a click, and with no live turn nothing else clears it.
+    let _ = adapter.set_status(&thread, "").await;
+}
+
 async fn handle_message(
     event: &serde_json::Value,
     team_id: &str,
@@ -2233,6 +2339,73 @@ fn build_set_status_body(channel_id: &str, thread_ts: &str, status: &str) -> ser
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- native stop button ---
+
+    #[test]
+    fn parse_session_stop_reads_documented_payload() {
+        let event = serde_json::json!({
+            "channel": "C0123ABC456",
+            "event_ts": "1783536983.783769",
+            "streaming_message_ts": ["1782234987.693923"],
+            "thread_ts": "1782234671.392669",
+            "type": "agent_session_stopped",
+            "user": "U123ABC456"
+        });
+        assert_eq!(
+            parse_session_stop(&event),
+            Some(SessionStop {
+                channel_id: "C0123ABC456".into(),
+                thread_ts: "1782234671.392669".into(),
+                user_id: "U123ABC456".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn parse_session_stop_rejects_missing_or_empty_fields() {
+        let base = serde_json::json!({"channel": "C1", "thread_ts": "1.2", "user": "U1"});
+        for key in ["channel", "thread_ts", "user"] {
+            let mut missing = base.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert_eq!(parse_session_stop(&missing), None, "missing {key}");
+            let mut empty = base.clone();
+            empty[key] = serde_json::json!("");
+            assert_eq!(parse_session_stop(&empty), None, "empty {key}");
+        }
+    }
+
+    #[test]
+    fn stop_permitted_follows_channel_and_user_allow_lists() {
+        let stop = SessionStop {
+            channel_id: "C1".into(),
+            thread_ts: "1.2".into(),
+            user_id: "U1".into(),
+        };
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<HashSet<String>>();
+        let (c1, u1, none) = (set(&["C1"]), set(&["U1"]), set(&[]));
+        assert!(stop_permitted(&stop, false, false, &c1, &u1));
+        assert!(!stop_permitted(&stop, false, false, &c1, &set(&["U2"])));
+        assert!(!stop_permitted(&stop, false, false, &set(&["C2"]), &u1));
+        assert!(!stop_permitted(&stop, true, false, &none, &none));
+        assert!(!stop_permitted(&stop, false, true, &none, &none));
+        assert!(stop_permitted(&stop, true, true, &none, &none));
+    }
+
+    #[test]
+    fn session_stop_targets_the_dispatched_session_key() {
+        let thread = ChannelRef {
+            platform: "slack".into(),
+            channel_id: "C1".into(),
+            thread_id: Some("1782234671.392669".into()),
+            parent_id: None,
+            origin_event_id: None,
+        };
+        assert_eq!(
+            crate::dispatch::Dispatcher::session_key(&thread),
+            "slack:1782234671.392669"
+        );
+    }
 
     // --- trust gate tests ---
 
